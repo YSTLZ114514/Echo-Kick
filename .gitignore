@@ -1,0 +1,24 @@
+# Runtime, downloaded models and private viewer data
+.venv/
+.downloads/
+models/
+runtime/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+settings*.json
+*.gguf
+*.bin
+*.part
+*.dll
+*.exe
+*.zip
+.env*
+backup-*/
+*.srt
+*.ass
+*.wav
+.vscode/
+.idea/
+.ruff_cache/
