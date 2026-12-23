@@ -1,4 +1,4 @@
-"""KICK / 7TV. No web content is rendered as HTML. Decode off the GUI thread."""
+"""KICK / Twitch / 7TV. No web content is rendered as HTML. Decode off the GUI thread."""
 
 import bisect
 import collections
@@ -16,7 +16,7 @@ from PySide6.QtGui import QImageReader
 TOKEN = re.compile(r"\[emote:(\d{1,16}):([^\]\r\n]{1,100})\]")
 
 
-def tokenize(raw, sevens):
+def tokenize(raw, sevens, native=None):
     parts = []
 
     def words(s):
@@ -32,17 +32,23 @@ def tokenize(raw, sevens):
                 parts.append(("", w))
 
     start = 0
-    for m in TOKEN.finditer(raw):
-        words(raw[start : m.start()])
-        parts.append(("k" + m[1], m[2]))
-        start = m.end()
+    if native is None:
+        native = [(m.start(), m.end(), "k" + m[1], m[2]) for m in TOKEN.finditer(raw)]
+    for left, right, key, name in native:
+        if not start <= left < right <= len(raw):
+            continue
+        words(raw[start:left])
+        parts.append((key, name))
+        start = right
     words(raw[start:])
     return parts
 
 
-def catalogue(uid):
+def catalogue(uid, platform="kick"):
+    if platform not in ("kick", "twitch"):
+        return {}
     result = {}
-    for path in ["emote-sets/global", "users/kick/" + str(int(uid))]:
+    for path in ["emote-sets/global", f"users/{platform}/" + str(int(uid))]:
         try:
             r = requests.get("https://7tv.io/v3/" + path, timeout=(3, 6))
             r.raise_for_status()
@@ -116,7 +122,7 @@ class Emotes:
             pass
 
     def load(self, key):
-        if not re.fullmatch(r"k\d{1,16}|7[A-Za-z0-9]{10,40}", key):
+        if not re.fullmatch(r"k\d{1,16}|7[A-Za-z0-9]{10,40}|t[A-Za-z0-9_-]{1,80}", key):
             raise ValueError("bad ID")
         file = self.folder / (key + ".img")
         try:
@@ -127,6 +133,8 @@ class Emotes:
         url = (
             "https://files.kick.com/emotes/" + key[1:] + "/fullsize"
             if key[0] == "k"
+            else "https://static-cdn.jtvnw.net/emoticons/v2/" + key[1:] + "/default/dark/2.0"
+            if key[0] == "t"
             else "https://cdn.7tv.app/emote/" + key[1:] + "/2x.webp"
         )
         data = bytearray()

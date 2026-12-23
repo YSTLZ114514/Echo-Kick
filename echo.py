@@ -55,9 +55,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from emotes import Emotes, tokenize
+from emotes import Emotes
+from engine import ROOT
 from overlay import DAN_RATES, Screen, SideDelegate, drawparts, fontof, pieces
-from player import ROOT, Player, now
+from player import Player, now
+from sources import parse_source
 
 CONF = ROOT / "settings.json"
 DEFAULT = dict(
@@ -826,16 +828,22 @@ class Window(QWidget):
         self.src = QLineEdit(c["src"])
         self.src.setMinimumWidth(90)
         self.src.setFocusPolicy(Qt.ClickFocus)
-        self.src.setPlaceholderText("KICK 频道或直播链接")
+        self.src.setPlaceholderText("KICK 频道名或 Twitch / YouTube 直播链接")
+        self.src.setToolTip("输入 xqc 看 KICK，或粘贴 twitch.tv/xqc、YouTube 直播链接")
         self.src.returnPressed.connect(self.toggle)
+        self.src.textChanged.connect(self.share_visibility)
         self.go = button("开始观看", self.toggle, "Play", "", "primary")
+        self.share = button("网页翻译", self.share_tab, "", "直连不可用时，在浏览器共享直播标签页和声音")
         self.demo = button("试看", lambda: self.begin(True), "MonitorPlay", "播放本地样片")
         self.a = button("A  影院", lambda: self.setTheme("A"), "Moon", "沉浸影院")
         self.d = button("D  桌面", lambda: self.setTheme("D"), "Sun", "原生桌面")
         self.gear = button("", self.settings, "Settings", "设置中心")
         self.logo = button("Echo", self.only, "AudioLines", "隐藏侧栏", "brand")
         self.logo.setIconSize(QSize(28, 28))
-        self.top = box([self.logo, (self.src, 1), self.go, self.demo, self.d, self.a, self.gear], False, 5, 7)
+        self.top = box(
+            [self.logo, (self.src, 1), self.go, self.share, self.demo, self.d, self.a, self.gear], False, 5, 7
+        )
+        self.share_visibility(self.src.text())
         self.view = Screen(self)
         self.view.setFocusPolicy(Qt.ClickFocus)
         self.view.setObjectName("screen")
@@ -953,9 +961,9 @@ class Window(QWidget):
         self.danBtn = button("弹幕", self.toggleDan, "MessagesSquare", "滚动弹幕")
         self.subBtn = button("", self.toggleSub, "Captions", "切换主播字幕")
         self.chatBtn = button("", self.toggleChat, "MessageSquareText", "观众聊天")
-        self.live = label("KICK", "live")
+        self.live = label("Echo", "live")
         self.live.setContentsMargins(9, 0, 6, 0)
-        self.nameTag = label(self.channelName, "hot")
+        self.nameTag = label(self.channelName[:14], "hot")
         self.pipBtn = button("", self.mini, "PictureInPicture2", "小窗")
         self.fullBtn = button("", self.full, "Maximize", "全屏")
         self.control = box(
@@ -978,7 +986,7 @@ class Window(QWidget):
             7,
             2,
         )
-        self.info = label("本地翻译   ·   直接输入频道名，或试看本地片段", "status")
+        self.info = label("本地翻译   ·   输入 KICK 频道名，或粘贴 Twitch / YouTube 直播链接", "status")
         self.root.addWidget(self.top)
         self.root.addWidget(self.body, 1)
         self.root.addWidget(self.info)
@@ -993,7 +1001,10 @@ class Window(QWidget):
 
     @staticmethod
     def name(src):
-        return src.split("?")[0].rstrip("/").split("/")[-1][:28] or "KICK"
+        try:
+            return parse_source(src).key
+        except ValueError:
+            return ""
 
     def bind(self):
         for old in getattr(self, "shortcuts", []):
@@ -1014,14 +1025,20 @@ class Window(QWidget):
         c["volume"] = self.vol.value()
         c["src"] = self.src.text().strip()
         if self.channelName:
-            c["channels"][self.channelName.casefold()] = {
+            c["channels"][self.channelName] = {
                 k: copy.deepcopy(c[k])
                 for k in ["terms", "style", "delay", "mode", "level", "lang", "size", "sync", "filter"]
             }
         data = {k: v for k, v in c.items() if k != "key"}
+        if self.name(c["src"]) != self.channelName:
+            data["terms"] = {}
+            data.update(c["channels"].get(self.name(c["src"]), {}))
         if "?" in data["url"]:
             data["url"] = ""
-        if "?" in data["src"]:
+        try:
+            src = parse_source(data["src"])
+            data["src"] = src.url if src.kind in ("kick", "youtube", "twitch") else DEFAULT["src"]
+        except ValueError:
             data["src"] = DEFAULT["src"]
         tmp = CONF.with_suffix(".tmp")
         try:
@@ -1295,15 +1312,7 @@ class Window(QWidget):
             }
             p.retarget(**changes)
             if prev["seven"] != c["seven"]:
-                for r in list(p.chat.rows):
-                    r.parts = tokenize(r.raw, p.chat.sevens if c["seven"] else {})
-                    r.plain = p.chat.text(r.parts)
-                    if not r.plain:
-                        r.zh = ""
-                        r.source = "表情"
-                    elif not r.zh:
-                        r.zh = r.plain
-                        r.source = "原文"
+                p.chat.refresh_parts()
             p.chat.revision += 1
         self.config()
         self.view.update()
@@ -1388,20 +1397,42 @@ class Window(QWidget):
         else:
             self.begin(False)
 
-    def begin(self, demo):
+    def share_visibility(self, text):
+        try:
+            self.share.setVisible(parse_source(text).kind in ("twitch", "youtube"))
+        except ValueError:
+            self.share.hide()
+
+    def share_tab(self):
+        if self.player:
+            self.end()
+        self.begin(False, browser=True)
+
+    def begin(self, demo, browser=False):
         if self.player:
             return
         c = self.c
+        try:
+            source = parse_source("demo" if demo else self.src.text())
+            if browser and source.kind not in ("youtube", "twitch"):
+                raise ValueError("请先粘贴 YouTube 或 Twitch 直播链接")
+        except ValueError as exc:
+            self.view.msg = str(exc)
+            self.info.setText(str(exc))
+            self.view.update()
+            return
         if not demo:
-            new = self.name(self.src.text().strip())
+            new = source.key
             if new != self.channelName:
                 self.config()
                 self.channelName = new
                 c["terms"] = {}
-                c.update(copy.deepcopy(c["channels"].get(new.casefold(), {})))
+                c.update(copy.deepcopy(c["channels"].get(new, {})))
         self.config()
         cfg = copy.deepcopy(c)
-        cfg["src"] = "demo" if demo else c["src"]
+        cfg["src"] = source.url
+        cfg["browser"] = browser
+        self.share.setVisible(not browser and source.kind in ("twitch", "youtube"))
         self.demoRun = demo
         self.danRows = []
         self.nextChat = 0
@@ -1410,7 +1441,8 @@ class Window(QWidget):
         self.rows.clear()
         self.history.clear()
         self.pending.clear()
-        self.nameTag.setText("本地样片" if demo else self.channelName[:14])
+        self.nameTag.setText(source.name[:14])
+        self.nameTag.setToolTip(source.label + " · " + source.name)
         self.go.setText("停止")
         self.demo.setEnabled(False)
         self.src.setEnabled(False)
@@ -1427,7 +1459,8 @@ class Window(QWidget):
         self.go.setText("开始观看")
         self.demo.setEnabled(True)
         self.src.setEnabled(True)
-        self.live.setText("KICK")
+        self.share_visibility(self.src.text())
+        self.live.setText("Echo")
         self.view.img = None
         self.view.caption = ""
         self.view.msg = "已停止播放"
@@ -1526,6 +1559,12 @@ class Window(QWidget):
         if self.side.isVisible() and self.page == 0 and t0 - self.lastAnimated > 0.055:
             self.list.viewport().update()
             self.lastAnimated = t0
+        if p.terminal:
+            self.end()
+            self.view.msg = p.status
+            self.info.setText(p.status)
+            self.view.update()
+            return
         if p.status == "演示结束":
             self.end()
             self.view.msg = "演示结束 · 点击开始观看连接直播间"
@@ -1554,9 +1593,18 @@ class Window(QWidget):
             self.view.update()
         if t0 > self.nextStatus:
             self.nextStatus = t0 + 0.4
+            self.share.setVisible(
+                p.source.kind in ("twitch", "youtube") and not p.cfg.get("browser") and p.frame is None
+            )
             buffered = max(0, p.edge - max(0, p.clock))
             self.live.setText(
-                "暂停" if p.paused else "DEMO" if self.demoRun else "● LIVE" if p.clock >= 0 else "连接中"
+                "暂停"
+                if p.paused
+                else "DEMO"
+                if self.demoRun
+                else "● " + p.source.label
+                if p.clock >= 0
+                else p.source.label
             )
             self.delayBtn.setText(f"{p.target:.1f} s")
             desc = f"{p.status}    ·    {p.ai}    ·    缓冲 {buffered:.1f} s    目标 {p.target:.1f} s    下限 {p.minimum:.1f} s    ·    识别 {p.asr_ms} ms    翻译 {p.mt_ms} ms"

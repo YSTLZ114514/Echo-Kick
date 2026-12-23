@@ -40,7 +40,7 @@ def pieces(parts, f, h, width=0):
     x = y = 0
     runs = []
     for key, val in parts:
-        if key:
+        if key and key != "name":
             if width and x and x + h > width:
                 x = 0
                 y += line
@@ -421,7 +421,7 @@ class Screen(QWidget):
         super().__init__()
         self.w = w
         self.img = None
-        self.msg = "输入 KICK 频道名开始观看，或点击「试看」"
+        self.msg = "输入 KICK 频道名，或粘贴 Twitch / YouTube 直播链接"
         self.caption = ""
         self.setMinimumSize(320, 180)
         self.setAttribute(Qt.WA_OpaquePaintEvent)

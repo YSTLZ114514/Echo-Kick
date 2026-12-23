@@ -1,9 +1,19 @@
+import collections
+import dataclasses
 import json
+import queue
+import re
+import threading
 import time
 import uuid
+from datetime import datetime
 
 import requests
 import websocket
+
+import emotes
+import hy
+import livechat
 
 
 def connect():
@@ -21,14 +31,6 @@ def connect():
         cfg["cluster"], cfg["app_key"]
     )
     return websocket.create_connection(url, timeout=6, origin="https://kick.com")
-
-
-import collections
-import queue
-import re
-import threading
-
-import hy
 
 
 def simple(s):
@@ -64,12 +66,6 @@ def simple(s):
     return None
 
 
-import dataclasses
-from datetime import datetime
-
-import emotes
-
-
 @dataclasses.dataclass
 class Message:
     uid: str
@@ -82,6 +78,7 @@ class Message:
     zh: str = ""
     source: str = "排队"
     plain: str = ""
+    native: list | None = None
 
     def translated(self):
         pictures = [pair for pair in self.parts if pair[0]]
@@ -156,24 +153,31 @@ class Chat:
     def lookup(self, uid):
         if not uid:
             return
-        self.sevens = emotes.catalogue(uid)
+        self.sevens = emotes.catalogue(uid, self.p.source.kind)
+        self.refresh_parts()
+
+    def refresh_parts(self):
         for row in list(self.rows):
-            if not self.p.cfg.get("seven", True):
-                break
-            parts = emotes.tokenize(row.raw, self.sevens)
+            parts = emotes.tokenize(row.raw, self.sevens if self.p.cfg.get("seven", True) else {}, row.native)
             if row.parts != parts:
                 row.parts = parts
                 row.plain = self.text(parts)
+                row.zh = ""
+                row.source = "排队"
                 if not row.plain:
-                    row.zh = ""
                     row.source = "表情"
                 else:
                     self.submit(row)
         self.revision += 1
 
+    def active(self, channel):
+        return self.enabled and not self.p.stop.is_set() and self.p.channel == channel
+
     def run(self, channel):
         for _ in range(2):
             self.p.spawn(self.worker)
+        if self.p.source.kind in ("twitch", "youtube"):
+            return livechat.serve(self, self.p.source.kind)
         if getattr(self.p, "uid", None):
             self.p.spawn(self.lookup, self.p.uid)
         while not self.p.stop.is_set():
@@ -232,11 +236,11 @@ class Chat:
         if uid in self.seen or m.get("type") != "message":
             return
         self.seen.append(uid)
-        raw = (m.get("content") or "").strip()[:800]
-        if not raw:
+        raw = (m.get("content") or "")[:800]
+        if not raw.strip():
             return
         p = self.p
-        parts = emotes.tokenize(raw, self.sevens if p.cfg.get("seven", True) else {})
+        parts = emotes.tokenize(raw, self.sevens if p.cfg.get("seven", True) else {}, m.get("native"))
         plain = self.text(parts)
         ts = time.monotonic()
         age = 0
@@ -245,7 +249,11 @@ class Chat:
                 0,
                 min(
                     60,
-                    time.time() - datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")).timestamp(),
+                    time.time()
+                    - (
+                        m.get("timestamp")
+                        or datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")).timestamp()
+                    ),
                 ),
             )
         except (KeyError, ValueError, AttributeError):
@@ -259,6 +267,7 @@ class Chat:
             max(0, p.edge - age),
             ts - age,
             plain=plain,
+            native=m.get("native"),
         )
         self.rows.append(row)
         self.revision += 1

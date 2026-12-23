@@ -1,13 +1,11 @@
 import collections
 import logging
 import queue
-import re
 import threading
 from time import perf_counter as now
 from urllib.parse import urlparse
 
 import av
-import m3u8
 import numpy as np
 import requests
 import sounddevice as sd
@@ -16,43 +14,9 @@ from PySide6.QtGui import QImage
 
 import hy
 from chat import Chat
-from engine import ROOT, Engine
-
-
-class Offline(Exception):
-    pass
-
-
-def resolve(src, quality, callback=None):
-    if src == "demo":
-        return str(ROOT / "demo.mp4")
-    if "://" not in src:
-        src = "https://kick.com/" + src
-    u = urlparse(src)
-    if u.scheme not in ("https", "http"):
-        raise ValueError()
-    if u.hostname in ("kick.com", "www.kick.com"):
-        slug = u.path.strip("/").split("/")[0]
-        if not re.fullmatch("[a-zA-Z0-9_-]+", slug):
-            raise ValueError()
-        r = requests.get("https://kick.com/api/v2/channels/" + slug, timeout=10)
-        r.raise_for_status()
-        data = r.json()
-        if "livestream" not in data:
-            raise ValueError()
-        if callback and data.get("chatroom"):
-            callback(int(data["chatroom"]["id"]), data.get("user_id"))
-        if not data["livestream"]:
-            raise Offline()
-        src = data["playback_url"]
-    r = requests.get(src, timeout=10)
-    r.raise_for_status()
-    if not r.text.lstrip().startswith("#EXTM3U"):
-        raise ValueError()
-    items = [p for p in m3u8.loads(r.text, uri=r.url).playlists if p.stream_info.resolution]
-    if not items:
-        return src
-    return min(items, key=lambda p: abs(p.stream_info.resolution[1] - quality)).absolute_uri
+from engine import Engine
+from sources import Offline, UseBrowser, open_media, parse_source
+from tabshare import open_tab
 
 
 def push(q, item):
@@ -138,6 +102,8 @@ def remote(cfg, context, en):
 class Player:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.source = parse_source(cfg["src"])
+        self.terminal = False
         self.stop = threading.Event()
         self.results = queue.Queue(200)
         self.status = "正在加载模型"
@@ -193,9 +159,12 @@ class Player:
             self.catching = True
 
     def subscribe(self, channel, uid=None):
+        if self.stop.is_set() or channel == self.channel:
+            return
+        first = self.channel is None
         self.uid = uid
-        if self.channel is None and not self.stop.is_set():
-            self.channel = channel
+        self.channel = channel
+        if first:
             self.spawn(self.chat.run, channel)
 
     def start(self):
@@ -305,6 +274,17 @@ class Player:
                 b = max(b, self.clock + 1.15)
             push(self.results, (self.base + a, self.base + b, en, zh))
 
+    def browser_chat(self):
+        if self.source.kind == "twitch":
+            self.subscribe(self.source.name)
+        elif self.source.kind == "youtube":
+            try:
+                from clypso_chat.lookup import youtube_live_id
+
+                self.subscribe(self.source.video or youtube_live_id(self.source.url, timeout=8))
+            except Exception:
+                self.chat.status = "请用具体直播链接连接聊天"
+
     def run(self):
         try:
             try:
@@ -334,33 +314,49 @@ class Player:
         except Exception as ex:
             self.ai = "模型不可用 " + type(ex).__name__
             logging.exception("model")
+        if self.cfg.get("browser"):
+            if self.stop.is_set():
+                return
+            try:
+                with open_tab(self) as container:
+                    self.spawn(self.browser_chat)
+                    self.play(container)
+                self.status = "网页共享已结束"
+            except Exception as exc:
+                logging.warning("tab %s", type(exc).__name__)
+                self.status = "未收到网页音视频 · 请重新共享直播标签页和声音"
+            self.terminal = True
+            return
         while not self.stop.is_set():
             try:
                 self.status = "正在连接"
                 self.frame = None
-                uri = resolve(self.cfg["src"], self.cfg["quality"], self.subscribe)
-                if self.stop.is_set():
-                    return
-                with av.open(
-                    uri,
-                    timeout=(12, 12),
-                    options={"live_start_index": "-2"} if self.cfg["src"] != "demo" else {},
-                ) as c:
+                with open_media(self.source, self.cfg["quality"], self.subscribe, self.stop) as c:
+                    if self.stop.is_set():
+                        return
                     self.play(c)
                 if self.cfg["src"] == "demo":
                     self.status = "演示结束"
                     return
                 self.status = "直播中断 · 5 秒后重连"
+            except UseBrowser as exc:
+                self.status = str(exc) + " · 请点「网页翻译」"
+                self.terminal = True
+                return
             except Offline:
                 self.status = "频道未开播 · 每 30 秒检查"
                 self.stop.wait(30)
                 continue
             except Exception as ex:
                 self.status = "连接或播放失败 · " + type(ex).__name__ + " · 5 秒后重试"
+                if self.source.kind in ("youtube", "twitch"):
+                    self.status = "直连失败 · 5 秒后重试，或点「网页翻译」"
                 logging.warning("playback %s", type(ex).__name__)
             self.stop.wait(5)
 
     def play(self, c):
+        if not c.streams.video or not c.streams.audio:
+            raise ValueError("missing video or audio")
         video, audio = c.streams.video[0], c.streams.audio[0]
         video.thread_type = "SLICE"
         self.buffering = True
@@ -495,7 +491,7 @@ class Player:
                 while self.clock < 0 or t > self.clock + 0.03:
                     if halt.wait(0.005) or self.stop.is_set():
                         return
-                a = f.to_ndarray(format="bgra")
+                a = np.ascontiguousarray(f.to_ndarray(format="bgra"))
                 self.frame = QImage(
                     a.data, f.width, f.height, a.strides[0], QImage.Format.Format_RGB32
                 ).copy()

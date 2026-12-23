@@ -1,12 +1,17 @@
 """Native UI, emote, timeline, wheel and optional local playback checks."""
 
+import io
 import json
 import sys
 import tempfile
+import threading
 import time
 from itertools import pairwise
 from pathlib import Path
+from unittest.mock import patch
 
+import av
+import requests
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QObject, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QWheelEvent
 from PySide6.QtWidgets import QApplication, QWidget
@@ -15,7 +20,10 @@ import echo
 import emotes
 from chat import Message, slang
 from echo import DEFAULT, Player, Settings, Window, app, export
+from livechat import twitch_message, youtube_message
 from overlay import DAN_RATES, Dan, MotionClock, layer
+from sources import Offline, UseBrowser, parse_source, twitch_stream, youtube_format
+from tabshare import Tab
 
 
 def check_settings_windows(a, w):
@@ -79,6 +87,143 @@ def check_motion():
             images.append(bytes(image.constBits()))
         assert len(set(images)) == 4
     print("Smooth motion, clock discontinuities, pause and fractional pixel rendering ok")
+
+
+def check_platforms(w):
+    video = "Aa9_cb-DE42"
+    src = parse_source("https://m.youtube.com/watch?si=extra&v=" + video + "&t=23")
+    assert src.video == video and src.url == "https://www.youtube.com/watch?v=" + video
+    assert parse_source("youtu.be/" + video + "?si=extra") == parse_source("youtube.com/live/" + video) == src
+    assert parse_source("youtube.com/@ABC/live").key == "youtube:@abc"
+    assert parse_source("youtube.com/channel/UCAbCD/live").name == "channel/UCAbCD"
+    assert src.key != parse_source("youtu.be/" + video.lower()).key
+    assert parse_source("xqc").key == "xqc" and parse_source("twitch.tv/XQc").key == "twitch:xqc"
+    assert parse_source("twitch:xQc") == parse_source("https://www.twitch.tv/xqc?ref=abc")
+    for wrong in ["", "youtube.com/watch?v=abc", "https://twitch.tv/videos/123", "file:///demo.mp4"]:
+        try:
+            parse_source(wrong)
+        except ValueError:
+            continue
+        raise AssertionError(wrong)
+    assert twitch_stream({"720p30": 1, "720p60": 2, "audio_only": 3, "best": 4}, 720) == 2
+    try:
+        twitch_stream({}, 720)
+    except Offline:
+        pass
+    else:
+        raise AssertionError("offline")
+    fmt = dict(
+        url="https://media.invalid/live", height=480, protocol="m3u8_native", acodec="aac", vcodec="avc"
+    )
+    muted = dict(fmt, height=1080, acodec="none")
+    assert youtube_format([muted, dict(fmt, has_drm=True), fmt], 1080) == fmt
+    try:
+        youtube_format([muted], 1080)
+    except UseBrowser:
+        pass
+    else:
+        raise AssertionError("missing audio")
+    with patch.object(Player, "start"):
+        w.c["terms"] = {"gg": "老频道"}
+        w.src.setText("twitch.tv/XQC")
+        assert not w.share.isHidden()
+        w.begin(False)
+        assert not w.c["terms"]
+        prev = w.c.copy()
+        w.c.update(terms={"gg": "新频道"}, delay=9)
+        w.apply(prev)
+        p = w.player
+        p.edge = 12
+        p.epoch = 1
+        p.clock = 5
+        line = (
+            "@display-name=Tester;emotes=25:3-7;id=tx;room-id=20;tmi-sent-ts="
+            + str(int(time.time() * 1000))
+            + " :test!user@test PRIVMSG #xqc :gg Kappa"
+        )
+        msg = twitch_message(line, "xqc")
+        assert twitch_message(line, "wrong") is None
+        p.chat.add(msg)
+        p.chat.add(msg)
+        assert len(p.chat.rows) == 1
+        r = p.chat.rows[0]
+        assert r.zh == "新频道" and r.translated()[-1] == ("t25", "Kappa")
+        p.cfg["seven"] = False
+        p.chat.refresh_parts()
+        assert r.parts[-1] == ("t25", "Kappa")
+        w.populate(p)
+        assert not w.visibleRows
+        p.clock = 12
+        w.populate(p)
+        assert w.visibleRows == [r]
+        w.view.tracks.update(w.visibleRows, 12, 1, w.c, QRect(0, 0, 900, 520), 460)
+        assert w.view.tracks.tracks
+        w.end()
+        w.src.setText("youtu.be/" + video + "?si=discard")
+        w.share.click()
+        assert w.player.cfg["browser"] and w.player.source.video == video and not w.c["terms"]
+        data = json.loads(echo.CONF.read_text("utf8"))
+        assert data["src"] == src.url and data["channels"]["twitch:xqc"]["delay"] == 9
+        t = time.time()
+        item = dict(id="m", author="Test", text="gg :wave:", ts=t - 1, emotes=[":wave:"])
+        assert youtube_message(item, t + 120) is None
+        p = w.player
+        p.edge = 10
+        p.epoch = 1
+        p.clock = 9.2
+        p.chat.add(youtube_message(item, t))
+        r = p.chat.rows[-1]
+        assert abs(r.pts - 9) < 0.2 and r.zh == "打得好" and r.translated()[-1] == ("name", ":wave:")
+        w.populate(p)
+        assert w.visibleRows == [r]
+        w.end()
+        w.src.setText("xqc")
+        w.begin(False)
+        assert w.c["terms"] == {"gg": "老频道"}
+        w.end()
+        w.c["terms"] = {}
+        w.src.setText("https://media.invalid/live.m3u8?signature=discard")
+        w.config()
+        assert "discard" not in echo.CONF.read_text("utf8")
+        w.src.setText(DEFAULT["src"])
+        w.config()
+    print("Platform URLs, preferences, quality, emotes, chat timing and fallback ok")
+
+
+def check_tab():
+    payload = io.BytesIO()
+    with av.open(payload, "w", format="webm", options={"live": "1"}) as mux:
+        video = mux.add_stream("libvpx", rate=12)
+        video.width, video.height, video.pix_fmt = 160, 90, "yuv420p"
+        audio = mux.add_stream("libopus", rate=48000)
+        audio.layout = "stereo"
+        for i in range(6):
+            frame = av.VideoFrame(160, 90, "yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            frame.pts = i
+            mux.mux(video.encode(frame))
+            sound = av.AudioFrame(format="s16", layout="stereo", samples=4000)
+            sound.planes[0].update(bytes(sound.planes[0].buffer_size))
+            sound.sample_rate = 48000
+            sound.pts = i * 4000
+            mux.mux(audio.encode(sound))
+        mux.mux(video.encode(None))
+        mux.mux(audio.encode(None))
+    with Tab(threading.Event(), 480) as tab, requests.Session() as client:
+        client.trust_env = False
+        page = client.get(tab.origin, timeout=2).content
+        assert tab.key.encode() not in page and b"__HEIGHT__" not in page
+        headers = {"X-Echo": tab.key, "Origin": tab.origin}
+        assert client.post(tab.origin + "/media", data=b"bad", timeout=2).status_code == 403
+        for part in [payload.getvalue()[:91], payload.getvalue()[91:]]:
+            client.post(tab.origin + "/media", headers=headers, data=part, timeout=2).raise_for_status()
+        client.post(tab.origin + "/stop", headers=headers, timeout=2).raise_for_status()
+        with av.open(tab, format="webm") as container:
+            decoded = {type(frame) for frame in container.decode()}
+            assert av.VideoFrame in decoded and av.AudioFrame in decoded
+        assert tab.read(5) == b""
+    print("Tab media ingestion, audio/video decoding and shutdown ok")
 
 
 def run():
@@ -206,6 +351,8 @@ def run():
     w.c["theme"] = "D"
     w.config()
     print("Emote, context, sync, mini-player and independent overlay ok")
+    check_platforms(w)
+    check_tab()
     if "--demo" in sys.argv:
         if "--cpu" in sys.argv:
             w.c.update(device="cpu", asr="small.en", strong=False)

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Echo · 网页翻译</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at 15% 18%,#213250,transparent 62%),#10151e;color:#f7faff;font:16px/1.8 "Microsoft YaHei",sans-serif}
+main{margin:24px;padding:clamp(26px,6vw,56px);max-width:620px;background:#192333;border:1px solid #364662;border-radius:26px;box-shadow:0 24px 90px #0004}
+header{color:#9ec3ff;font-weight:600;letter-spacing:2px}
+h1{font-size:clamp(23px,4vw,32px);margin:18px 0 8px}
+p{color:#c5d1e5;margin:8px 0}
+button{font:inherit;font-weight:bold;border:0;border-radius:12px;padding:10px 23px;color:#10151e;background:#a7ceff;cursor:pointer;margin:18px 0 8px}
+button:disabled{opacity:.6;cursor:default}
+small{display:block;color:#9daec8;margin-top:16px}
+#status{color:#ffd1a5}
+</style>
+<main>
+<header>▥　ECHO　/　网页翻译</header>
+<h1>把正在播放的直播交给 Echo</h1>
+<p>在同一浏览器打开直播，播放后回到这里。点击下方按钮，选择直播所在的<b>标签页</b>，勾选<b>共享标签页音频</b>。</p>
+<button id="action">选择直播标签页</button>
+<p id="status" role="status"></p>
+<small>建议使用 Edge 或 Chrome。保留本页，在 Echo 里看中文字幕。画面和声音仅传给这台电脑上的 Echo。停止共享后，本次连接结束。</small>
+</main>
+<script>
+const key=location.hash.slice(1);
+history.replaceState(null,"","/");
+const button=document.querySelector("#action"), note=document.querySelector("#status");
+let stream,recorder,finished=false,chain=Promise.resolve(),pending=0;
+const release=()=>stream?.getTracks().forEach(t=>t.stop());
+async function send(path,body) {
+  const r=await fetch(path,{method:"POST",headers:{"X-Echo":key},body,cache:"no-store",signal:AbortSignal.timeout(5000)});
+  if(!r.ok) throw Error();
+}
+function end(message="共享已停止。可以关闭本页。") {
+  if(finished)return;
+  finished=true;
+  if(recorder?.state==="recording")recorder.stop();
+  release();
+  button.disabled=true;
+  button.textContent="共享结束";
+  note.textContent=message;
+  send("/stop").catch(()=>{});
+}
+button.onclick=async()=>{
+  if(recorder)return end();
+  button.disabled=true;
+  try {
+    stream=await navigator.mediaDevices.getDisplayMedia({
+      video:{displaySurface:"browser",height:{ideal:__HEIGHT__,max:__HEIGHT__},frameRate:{ideal:60,max:60}},
+      audio:{suppressLocalAudioPlayback:true,echoCancellation:false,noiseSuppression:false,autoGainControl:false},
+      selfBrowserSurface:"exclude",systemAudio:"exclude",surfaceSwitching:"exclude",monitorTypeSurfaces:"exclude"
+    });
+    if(stream.getVideoTracks()[0]?.getSettings().displaySurface!=="browser" || !stream.getAudioTracks().length){
+      release();
+      note.textContent="请选择浏览器标签页，并勾选共享标签页音频。";
+      return;
+    }
+    const type=["video/webm;codecs=vp8,opus","video/webm;codecs=vp9,opus"].find(t=>MediaRecorder.isTypeSupported(t));
+    if(!type)throw Error();
+    recorder=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:6000000});
+    recorder.ondataavailable=e=>{
+      if(!e.data.size||finished)return;
+      if(++pending>16)return end("连接太慢，请在 Echo 里重新开始网页翻译。");
+      chain=chain.then(()=>finished?undefined:send("/media",e.data))
+        .catch(()=>end("Echo 已断开。重新点击「网页翻译」即可再连接。")).finally(()=>pending--);
+    };
+    recorder.onerror=()=>end("共享出错，请重新打开网页翻译。");
+    stream.getTracks().forEach(t=>t.onended=()=>end());
+    recorder.start(250);
+    const monitor=setInterval(async()=>{
+      if(finished){clearInterval(monitor);return;}
+      try{await send("/active");}catch{end("Echo 已断开，可以关闭本页。");}
+    },2000);
+    button.textContent="停止共享";
+    note.textContent="已开始共享。切回 Echo 观看，保持这个页面打开。";
+  } catch(e) {
+    release();recorder=null;
+    note.textContent=e.name==="NotAllowedError"?"共享已取消。可以重新选择。":"无法共享，请使用 Edge 或 Chrome 重试。";
+  } finally {button.disabled=finished;}
+};
+window.addEventListener("pagehide",()=>{release();fetch("/stop",{method:"POST",headers:{"X-Echo":key},keepalive:true}).catch(()=>{});});
+if(!key){button.disabled=true;note.textContent="本次连接已过期，请在 Echo 里重新打开网页翻译。";}
+</script>
+</html>

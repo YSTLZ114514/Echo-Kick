@@ -1,6 +1,12 @@
 Tencent HY is licensed under the Tencent HY Community License Agreement, Copyright © 2025 Tencent. All Rights Reserved. The trademark rights of “Tencent HY” are owned by Tencent or its affiliate.
 
-Echo is an independent local player. No affiliation with or endorsement by Tencent, KICK or 7TV. Optional model files and runtime binaries are not included. See HY-License.txt for the terms if you use HY-MT.
+Echo is an independent local player. No affiliation with or endorsement by Tencent, KICK, Twitch, YouTube or 7TV. Optional model files and runtime binaries are not included. See HY-License.txt for the terms if you use HY-MT.
 
 Lucide icons are bundled under ISC / MIT. See Lucide-LICENSE.txt.
 English to Chinese fallback: Jörg Tiedemann and Santhosh Thottingal, “OPUS-MT — Building open translation services for the World”, EAMT 2020. OPUS-MT model CC BY 4.0, obtained from Argos packages at runtime.
+
+Live adapters installed from PyPI at setup time:
+- Streamlink (BSD-2-Clause), https://github.com/streamlink/streamlink
+- yt-dlp (Unlicense), https://github.com/yt-dlp/yt-dlp
+- clypso-chat (MIT), https://pypi.org/project/clypso-chat/
+See the installed distributions for their respective license files.
