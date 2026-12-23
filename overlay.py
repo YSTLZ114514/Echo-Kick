@@ -1,18 +1,29 @@
 import collections
+import math
 import re
 import time
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
     QRadialGradient,
 )
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QWidget
+
+DAN_RATES = (0, 60, 90, 120, 144, 165, 240)
+
+
+def layer(width, height, scale):
+    image = QImage(math.ceil(width * scale), math.ceil(height * scale), QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(scale)
+    image.fill(Qt.transparent)
+    return image
 
 
 def fontof(n, bold=False, family="Microsoft YaHei UI"):
@@ -61,21 +72,24 @@ def drawparts(p, cache, layout, left, top, font, color, images=True, animate=Tru
     fm = QFontMetrics(font)
     base = (line - fm.height()) // 2 + fm.ascent()
     for x, y, key, value, w in runs:
-        x = int(left + x)
-        y = int(top + y)
+        x = left + x
+        y = top + y
         if key:
             img = cache.image(key, animate) if images else None
             if img is not None:
                 size = img.size().scaled(w, w, Qt.KeepAspectRatio)
-                target = QRect(
-                    x + (w - size.width()) // 2, y + (line - size.height()) // 2, size.width(), size.height()
+                target = QRectF(
+                    x + (w - size.width()) // 2,
+                    y + (line - size.height()) // 2,
+                    size.width(),
+                    size.height(),
                 )
                 p.drawImage(target, img)
             else:
                 p.setPen(QColor(color))
                 p.setFont(fontof(10, True))
                 p.drawText(
-                    QRect(x, y, w, line),
+                    QRectF(x, y, w, line),
                     Qt.AlignCenter,
                     QFontMetrics(p.font()).elidedText(value, Qt.ElideRight, w),
                 )
@@ -84,9 +98,9 @@ def drawparts(p, cache, layout, left, top, font, color, images=True, animate=Tru
             if outline:
                 p.setPen(QColor("#cd08090c"))
                 for dx, dy in [(-outline, 0), (outline, 0), (0, -outline), (0, outline), (1, 2)]:
-                    p.drawText(x + dx, y + base + dy, value)
+                    p.drawText(QPointF(x + dx, y + base + dy), value)
             p.setPen(QColor(color))
-            p.drawText(x, y + base, value)
+            p.drawText(QPointF(x, y + base), value)
 
 
 def formatted(row, c, zh=True):
@@ -165,6 +179,38 @@ class SideDelegate(QStyledItemDelegate):
         p.restore()
 
 
+class MotionClock:
+    """Interpolate chunked audio timestamps, without changing A/V or chat timing."""
+
+    def __init__(self):
+        self.epoch = None
+        self.media = self.position = -1.0
+        self.sampled = self.changed = 0.0
+        self.running = False
+
+    def sample(self, media, epoch, moving, ts):
+        dt = max(0.0, ts - self.sampled)
+        jump = (
+            epoch != self.epoch
+            or (media < 0) != (self.media < 0)
+            or media < self.media - 0.2
+            or media > self.media + 0.35
+            or abs(media - self.position) > 0.35
+            or (self.running and dt > 0.35)
+        )
+        if jump or media != self.media:
+            self.changed = ts
+        running = moving and media >= 0 and ts - self.changed < 0.10
+        if jump:
+            self.position = media
+        elif running and self.running:
+            # Limit correction to 5% so an audio write never causes a visible step.
+            error = media - (self.position + dt)
+            self.position += dt * (1 + min(0.05, max(-0.05, error * 2)))
+        self.epoch, self.media, self.sampled, self.running = epoch, media, ts, running
+        return self.position, jump
+
+
 class Dan:
     def __init__(self):
         self.reset()
@@ -177,6 +223,20 @@ class Dan:
         self.lost = 0
         self.pending = collections.deque(maxlen=100)
         self.key = None
+
+    def advance(self, clock, rect):
+        for track in self.tracks:
+            track["x"] = rect.right() - (clock - track["start"]) * self.velocity
+        self.tracks = [t for t in self.tracks if t["x"] + t["len"] > rect.left() - 6]
+
+    def bounds(self, rect):
+        if not self.tracks:
+            return QRect()
+        left = math.floor(min(t["x"] for t in self.tracks)) - 8
+        right = math.ceil(max(t["x"] + t["len"] for t in self.tracks)) + 8
+        top = min(t["y"] for t in self.tracks) - 6
+        bottom = max(t["y"] + t["layout"][2] for t in self.tracks) + 6
+        return QRect(left, top, right - left, bottom - top).intersected(rect)
 
     def update(self, rows, clock, epoch, c, rect, captionY):
         sig = tuple(
@@ -192,8 +252,14 @@ class Dan:
                 "danfont",
                 "chatDelay",
                 "sync",
+                "theme",
+                "merge",
+                "varColor",
+                "danColor",
+                "seven",
+                "filter",
             ]
-        ) + (rect.width(), rect.height())
+        ) + (rect.x(), rect.y(), rect.width(), rect.height())
         if self.epoch != epoch or self.key != sig or clock < self.last - 0.2 or clock > self.last + 2:
             self.reset()
             self.key = sig
@@ -212,10 +278,9 @@ class Dan:
             rect.y() + rect.height() * c["area"] / 100, captionY - 5 if c["avoid"] else rect.bottom() - 35
         )
         n = max(0, min(c["density"], int((end - y0) // gap)))
-        velocity = rect.width() / max(3, c["speed"])
-        for t in self.tracks:
-            t["x"] = rect.right() - (clock - t["start"]) * velocity
-        self.tracks = [t for t in self.tracks if t["x"] + t["len"] > rect.left() and t["lane"] < n]
+        self.velocity = rect.width() / max(3, c["speed"])
+        self.advance(clock, rect)
+        self.tracks = [t for t in self.tracks if t["lane"] < n]
         if len(self.consumed) > 4000:
             self.consumed.intersection_update(r.uid for r in rows)
         for r in rows:
@@ -288,28 +353,66 @@ class Dan:
                 )
             )
 
+    @staticmethod
+    def sprite(t, scale, stroke):
+        # Keep animated emotes out of the text cache. Bound memory for long messages.
+        runs, width, height, line = t["layout"]
+        text = [r for r in runs if not r[2]]
+        emotes = [r for r in runs if r[2]]
+        image = None
+        if (width + 16) * (height + 12) * scale**2 > 512 * 1024:
+            emotes = runs
+        elif text:
+            image = layer(width + 16, height + 12, scale)
+            with QPainter(image) as painter:
+                drawparts(
+                    painter,
+                    None,
+                    (text, width, height, line),
+                    8,
+                    6,
+                    t["font"],
+                    t["color"],
+                    outline=stroke,
+                )
+        t["spriteKey"] = (scale, stroke)
+        t["sprite"] = image
+        t["live"] = (emotes, width, height, line)
+
     def draw(self, p, cache, c, rect):
         p.save()
         p.setClipRect(rect)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.setOpacity(c["alpha"] / 100)
+        scale = p.device().devicePixelRatioF()
         for t in self.tracks:
-            drawparts(
-                p,
-                cache,
-                t["layout"],
-                t["x"],
-                t["y"],
-                t["font"],
-                t["color"],
-                c["images"],
-                c["animate"],
-                c["danStroke"],
-            )
+            if t.get("spriteKey") != (scale, c["danStroke"]):
+                self.sprite(t, scale, c["danStroke"])
+            image = t["sprite"]
+            if image is not None:
+                # Qt rounds pure translations to whole pixels even with smooth sampling.
+                # A subpixel width bias keeps bilinear sampling active at native DPI.
+                target = QRectF(
+                    t["x"] - 8, t["y"] - 6, (image.width() + 0.001) / scale, image.height() / scale
+                )
+                p.drawImage(target, image)
+            if t["live"][0]:
+                drawparts(
+                    p,
+                    cache,
+                    t["live"],
+                    t["x"],
+                    t["y"],
+                    t["font"],
+                    t["color"],
+                    c["images"],
+                    c["animate"],
+                    c["danStroke"],
+                )
             if t["count"] > 1:
                 p.setPen(QColor("white"))
                 p.setFont(fontof(15, True))
-                p.drawText(int(t["x"] + t["layout"][1] + 2), t["y"] + 22, "× " + str(t["count"]))
+                p.drawText(QPointF(t["x"] + t["layout"][1] + 2, t["y"] + 22), "× " + str(t["count"]))
         p.restore()
 
 
@@ -321,10 +424,78 @@ class Screen(QWidget):
         self.msg = "输入 KICK 频道名开始观看，或点击「试看」"
         self.caption = ""
         self.setMinimumSize(320, 180)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.setMouseTracking(True)
         self.videoRect = self.rect()
         self.tracks = Dan()
         self.captionY = 9999
+        self.captionKey = None
+        self.motion = MotionClock()
+        self.animation = QTimer(self)
+        self.animation.setTimerType(Qt.PreciseTimer)
+        self.animation.setSingleShot(True)
+        self.animation.timeout.connect(self.animate)
+        self.period = 0
+        self.deadline = 0
+        self.nextAdmission = 0
+        self.damage = QRect()
+
+    def clearDan(self):
+        self.animation.stop()
+        self.tracks.reset()
+        self.motion = MotionClock()
+        self.damage = QRect()
+        self.nextAdmission = 0
+
+    def step(self, ts):
+        p = self.w.player
+        c = self.w.c
+        moving = not p.paused and not p.buffering and p.frame is not None
+        clock, jump = self.motion.sample(p.clock, p.epoch, moving, ts)
+        if jump:
+            self.tracks.reset()
+            self.nextAdmission = 0
+            self.w.nextChat = 0
+        if ts >= self.nextAdmission:
+            self.nextAdmission = ts + 0.05
+            rows = self.w.danRows if moving and self.w.danEpoch == p.epoch and not jump else ()
+            self.tracks.update(rows, clock, p.epoch, c, self.videoRect, self.captionY)
+        else:
+            self.tracks.advance(clock, self.videoRect)
+        bounds = self.tracks.bounds(self.videoRect)
+        dirty = self.damage.united(bounds)
+        self.damage = bounds
+        if not dirty.isEmpty():
+            self.update(dirty)
+
+    def syncDan(self, ts):
+        if not self.w.c["dan"] or not self.isVisible() or self.window().isMinimized():
+            self.animation.stop()
+            return
+        if not self.animation.isActive() and ts < self.nextAdmission:
+            return
+        hz = self.screen().refreshRate() or 60
+        fps = min(240, max(30, hz), DAN_RATES[self.w.c["danFps"]] or 240)
+        if self.animation.isActive() and self.period == 1 / fps:
+            return
+        self.period = 1 / fps
+        self.deadline = ts
+        self.animate()
+
+    def animate(self):
+        if self.w.player is None or not self.w.c["dan"]:
+            self.animation.stop()
+            return
+        self.step(time.perf_counter())
+        if not self.tracks.tracks or not self.motion.running:
+            self.animation.stop()
+            return
+        # Schedule against an absolute timeline. Skip missed frames, never replay a burst.
+        t = time.perf_counter()
+        self.deadline += self.period
+        if self.deadline < t + self.period * 0.4:
+            self.deadline = t + self.period
+        self.animation.start(max(1, round((self.deadline - t) * 1000)))
 
     def mouseMoveEvent(self, e):
         self.w.reveal()
@@ -340,7 +511,6 @@ class Screen(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#080b10"))
         w, h = self.width(), self.height()
         self.captionY = h - 60
         self.videoRect = self.rect()
@@ -359,57 +529,84 @@ class Screen(QWidget):
             r = QRect(QPoint(0, 0), self.img.size().scaled(self.size(), Qt.KeepAspectRatio))
             r.moveCenter(self.rect().center())
             self.videoRect = r
+            if not r.contains(e.rect()):
+                p.fillRect(e.rect(), QColor("#080b10"))
             p.drawImage(r, self.img)
-        if self.w.c["dan"]:
+        if self.w.c["dan"] and self.tracks.tracks:
             self.tracks.draw(p, self.w.images, self.w.c, self.videoRect)
         if self.caption:
             c = self.w.c
-            font = QFont(c["font"])
-            font.setBold(True)
-            size = max(13, round(c["size"] * min(1.6, w / 1040)))
-            while True:
-                font.setPixelSize(size)
-                fm = QFontMetrics(font)
-                rows = []
-                for s in self.caption.splitlines():
-                    line = ""
-                    for char in s:
-                        if fm.horizontalAdvance(line + char) > w * 0.9:
-                            rows.append(line)
-                            line = ""
-                        line += char
-                    rows.append(line)
-                if len(rows) <= 2 or size <= 14:
-                    break
-                size -= 2
-            y = (
-                self.videoRect.bottom()
-                - self.videoRect.height() * c["bottom"] / 100
-                - len(rows) * fm.height()
+            scale = self.devicePixelRatioF()
+            key = (
+                self.caption,
+                w,
+                h,
+                self.videoRect,
+                scale,
+                self.w.overlay(),
+                c["font"],
+                c["size"],
+                c["bottom"],
+                c["lang"],
+                c["bg"],
+                c["shadow"],
+                c["stroke"],
+                c["color"],
             )
-            if self.w.overlay():
-                y = min(y, h - 66 - len(rows) * fm.height())
-            y = max(y, 6)
-            self.captionY = y
-            p.setRenderHint(QPainter.Antialiasing)
-            for li, line in enumerate(rows):
-                if c["lang"] == 1 and li and len(rows) == 2:
-                    font.setPixelSize(max(13, int(size * 0.74)))
-                    font.setBold(False)
-                    fm = QFontMetrics(font)
-                width = fm.horizontalAdvance(line)
-                x = (w - width) / 2
-                p.fillRect(
-                    QRect(int(x) - 8, int(y), width + 16, fm.height()), QColor(0, 0, 0, round(c["bg"] * 2.55))
-                )
-                path = QPainterPath()
-                path.addText(QPointF(x, y + fm.ascent()), font, line)
-                if c["shadow"]:
-                    p.fillPath(path.translated(2, 3), Qt.black)
-                if c["stroke"]:
-                    p.strokePath(
-                        path, QPen(Qt.black, c["stroke"] * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                    )
-                p.fillPath(path, QColor(c["color"]))
-                y += fm.height()
+            if self.captionKey != key:
+                self.renderCaption(c, w, h, scale)
+                self.captionKey = key
+            self.captionY = self.captionTop
+            if e.rect().bottom() >= self.captionTop - 10:
+                p.drawImage(QPointF(0, self.captionTop - 10), self.captionImage)
+        elif self.captionKey is not None:
+            self.captionKey = self.captionImage = None
+        p.end()
+
+    def renderCaption(self, c, w, h, scale):
+        font = QFont(c["font"])
+        font.setBold(True)
+        size = max(13, round(c["size"] * min(1.6, w / 1040)))
+        while True:
+            font.setPixelSize(size)
+            fm = QFontMetrics(font)
+            rows = []
+            for s in self.caption.splitlines():
+                line = ""
+                for char in s:
+                    if fm.horizontalAdvance(line + char) > w * 0.9:
+                        rows.append(line)
+                        line = ""
+                    line += char
+                rows.append(line)
+            if len(rows) <= 2 or size <= 14:
+                break
+            size -= 2
+        y = self.videoRect.bottom() - self.videoRect.height() * c["bottom"] / 100 - len(rows) * fm.height()
+        if self.w.overlay():
+            y = min(y, h - 66 - len(rows) * fm.height())
+        y = max(y, 6)
+        self.captionTop = y
+        self.captionImage = layer(w, min(h, len(rows) * fm.height()) + 20, scale)
+        p = QPainter(self.captionImage)
+        y = 10
+        p.setRenderHint(QPainter.Antialiasing)
+        for li, line in enumerate(rows):
+            if c["lang"] == 1 and li and len(rows) == 2:
+                font.setPixelSize(max(13, int(size * 0.74)))
+                font.setBold(False)
+                fm = QFontMetrics(font)
+            width = fm.horizontalAdvance(line)
+            x = (w - width) / 2
+            p.fillRect(
+                QRect(int(x) - 8, int(y), width + 16, fm.height()), QColor(0, 0, 0, round(c["bg"] * 2.55))
+            )
+            path = QPainterPath()
+            path.addText(QPointF(x, y + fm.ascent()), font, line)
+            if c["shadow"]:
+                p.fillPath(path.translated(2, 3), Qt.black)
+            if c["stroke"]:
+                p.strokePath(path, QPen(Qt.black, c["stroke"] * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.fillPath(path, QColor(c["color"]))
+            y += fm.height()
         p.end()

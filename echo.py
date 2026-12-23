@@ -56,7 +56,7 @@ from PySide6.QtWidgets import (
 )
 
 from emotes import Emotes, tokenize
-from overlay import Screen, SideDelegate, drawparts, fontof, pieces
+from overlay import DAN_RATES, Screen, SideDelegate, drawparts, fontof, pieces
 from player import ROOT, Player, now
 
 CONF = ROOT / "settings.json"
@@ -136,6 +136,7 @@ DEFAULT.update(
     key="",
     theme="D",
     dan=True,
+    danFps=0,
     images=True,
     seven=True,
     animate=True,
@@ -220,16 +221,16 @@ def button(label, fn, image="", tip="", kind=""):
 
 def box(widgets, vertical=False, margin=0, spacing=7, parent=None):
     v = parent if parent is not None else QWidget()
-    l = (QVBoxLayout if vertical else QHBoxLayout)(v)
-    l.setContentsMargins(margin, margin, margin, margin)
-    l.setSpacing(spacing)
+    layout = (QVBoxLayout if vertical else QHBoxLayout)(v)
+    layout.setContentsMargins(margin, margin, margin, margin)
+    layout.setSpacing(spacing)
     for x in widgets:
         if x is None:
-            l.addStretch()
+            layout.addStretch()
         elif isinstance(x, tuple):
-            l.addWidget(*x)
+            layout.addWidget(*x)
         else:
-            l.addWidget(x)
+            layout.addWidget(x)
     return v
 
 
@@ -326,6 +327,7 @@ class Preview(QWidget):
     def __init__(self, dialog):
         super().__init__()
         self.dialog = dialog
+        self.emote = next(iter(dialog.w.images.cache), None)
         self.setFixedHeight(140)
 
     def paintEvent(self, e):
@@ -341,8 +343,8 @@ class Preview(QWidget):
         f = fontof(c["danSize"], True, c["danfont"])
         parts = [("", "这画面简直电影级  ")]
         cache = self.dialog.w.images
-        if cache.cache:
-            parts.append((next(iter(cache.cache)), "表情"))
+        if self.emote:
+            parts.append((self.emote, "表情"))
         else:
             parts.append(("", "😂"))
         p.setOpacity(c["alpha"] / 100)
@@ -397,6 +399,10 @@ class Settings(QDialog):
         self.hint = label("", "muted")
         self.hint.setWordWrap(True)
         self.hint.setMinimumHeight(24)
+        # Attach the empty stack first so populated pages never need reparenting.
+        right = box([self.title, self.hint, (self.pages, 1)], True, 19)
+        right.setObjectName("form")
+        box([(box([left, (right, 1)]), 1)], True, 12, parent=self)
 
         def page(title, iconname, desc, preview=False):
             k = len(self.buttons)
@@ -450,10 +456,13 @@ class Settings(QDialog):
             ed.setMinimumWidth(172)
             ed.setMaximumWidth(265)
             lb = label(title)
-            hint = label(detail, "muted")
-            hint.setWordWrap(True)
-            hint.setVisible(bool(detail))
-            row = box([(box([lb, hint], True, 0, 2), 1), ed], False, 9)
+            labels = [lb]
+            if detail:
+                # Showing an unparented label creates a temporary top-level window.
+                hint = label(detail, "muted")
+                hint.setWordWrap(True)
+                labels.append(hint)
+            row = box([(box(labels, True, 0, 2), 1), ed], False, 9)
             self.body.addWidget(row)
             self.fields[k] = (ed, lb, title, row)
             self.rows.append((k, title + detail, len(self.buttons) - 1))
@@ -503,6 +512,12 @@ class Settings(QDialog):
         add("shadow", "显示阴影")
         add("color", "文字颜色", detail="例如 #FFFFFF")
         page("弹幕与表情", "Smile", "仅叠加在本地画面上。表情图片按需从公开 CDN 下载。", True)
+        add(
+            "danFps",
+            "弹幕刷新率",
+            ["自动 · 跟随屏幕"] + [f"{hz} 帧/秒" for hz in DAN_RATES[1:]],
+            "最高 240 帧/秒。只调流畅度，不改变滚动速度。",
+        )
         add("images", "显示表情图片", detail="关闭后显示表情名称。")
         add("seven", "7TV 社区表情", detail="只匹配原始大小写的独立名称，频道词优先。")
         add("animate", "播放 GIF / WebP 动图")
@@ -575,8 +590,6 @@ class Settings(QDialog):
             add(k, title, detail="例如 " + seq)
         left.layout().addStretch()
         left.layout().addWidget(label("Echo  2.0", "muted"))
-        right = box([self.title, self.hint, (self.pages, 1)], True, 19)
-        right.setObjectName("form")
         opts = box(
             [
                 button("恢复本页默认", self.restore, "RotateCcw"),
@@ -590,7 +603,7 @@ class Settings(QDialog):
             False,
             8,
         )
-        box([(box([left, (right, 1)]), 1), opts], True, 12, parent=self)
+        self.layout().addWidget(opts)
         for b in self.findChildren(QPushButton):
             b.setAutoDefault(False)
         self.switch(index)
@@ -605,6 +618,8 @@ class Settings(QDialog):
         self.fields["delay"][0].setValue(v)
 
     def stats(self):
+        if self.pages.currentIndex() != 1:
+            return
         p = self.w.player
         c = self.draft
         low = (
@@ -628,6 +643,7 @@ class Settings(QDialog):
 
     def switch(self, i):
         self.pages.setCurrentIndex(i)
+        self.stats()
         self.title.setText(self.buttons[i][0].text())
         self.hint.setText(self.buttons[i][1])
         for j, (b, _) in enumerate(self.buttons):
@@ -732,8 +748,9 @@ class Settings(QDialog):
         self.saved = copy.deepcopy(c)
         self.stack.clear()
         self.refresh()
-        self.setStyleSheet(style(w.c["theme"]))
-        self.switch(self.pages.currentIndex())
+        if prev["theme"] != w.c["theme"]:
+            self.setStyleSheet(style(w.c["theme"]))
+            self.switch(self.pages.currentIndex())
         return True
 
     def save(self):
@@ -777,6 +794,8 @@ class Window(QWidget):
         except (OSError, ValueError):
             pass
         c = self.c
+        if not isinstance(c["danFps"], int) or c["danFps"] not in range(len(DAN_RATES)):
+            c["danFps"] = 0
         if not (ROOT / "models/large-v3-turbo/model.bin").exists() and c.get("asr") == "large-v3-turbo":
             c["asr"] = "small.en"
         if "version" not in c:
@@ -794,9 +813,11 @@ class Window(QWidget):
         self.nextStatus = 0
         self.channelName = self.name(c["src"])
         self.lastMouse = now()
-        self.lastFrame = 0
+        self.danRows = []
+        self.danEpoch = -1
         self.page = 0
         self.hideBars = False
+        self.settingsOpen = False
         self.lastAnimated = 0
         self.images = Emotes()
         self.resize(*c["geometrySize"])
@@ -965,6 +986,7 @@ class Window(QWidget):
         self.setTheme(c["theme"], False)
         self.view.setFocus()
         self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
         self.timer.start(16)
         self.cursor = QCursor.pos()
@@ -1057,7 +1079,7 @@ class Window(QWidget):
             self.control.hide()
         if not floating:
             self.demo.show()
-        self.reveal()
+        self.showBars()
         self.icons()
         QTimer.singleShot(0, self.place)
 
@@ -1096,10 +1118,15 @@ class Window(QWidget):
         self.go.setText("停止" if self.player else "开始观看")
         self.top.setGeometry(14, 12, max(200, w - 28), 54)
         self.control.setGeometry(12, h - 66, max(200, w - 24), 54)
-        self.top.raise_()
-        self.control.raise_()
 
     def reveal(self):
+        if self.settingsOpen:
+            return
+        self.lastMouse = now()
+        if self.hideBars:
+            self.showBars()
+
+    def showBars(self):
         self.lastMouse = now()
         if self.pip:
             return
@@ -1171,7 +1198,7 @@ class Window(QWidget):
 
     def toggleDan(self):
         self.c["dan"] = not self.c["dan"]
-        self.view.tracks.reset()
+        self.view.clearDan()
         self.view.update()
         self.icons()
         self.nextChat = 0
@@ -1218,21 +1245,38 @@ class Window(QWidget):
         self.settings(1)
 
     def settings(self, index=0):
-        self.reveal()
-        dialog = Settings(self, index)
-        dialog.exec()
-        dialog.deleteLater()
-        self.reveal()
+        if self.settingsOpen:
+            return
+        self.settingsOpen = True
+        try:
+            dialog = Settings(self, index)
+            if self.testAttribute(Qt.WA_DontShowOnScreen):
+                dialog.setAttribute(Qt.WA_DontShowOnScreen)
+            dialog.exec()
+            dialog.deleteLater()
+        finally:
+            self.settingsOpen = False
+            self.lastMouse = now()
+            self.cursor = QCursor.pos()
 
     def apply(self, prev):
         c = self.c
         p = self.player
-        self.setTheme(c["theme"], False)
-        self.demo.setVisible(not self.overlay() or self.view.width() > 700)
-        self.bind()
+        if prev["theme"] != c["theme"]:
+            self.setTheme(c["theme"], False)
+        else:
+            self.side.setVisible((c["chat"] or self.page == 1) and not self.pip and not self.isFullScreen())
+            self.icons()
+            if not c["hide"]:
+                self.showBars()
+        if prev["shortcuts"] != c["shortcuts"]:
+            self.bind()
         self.list.itemDelegate().layoutcache.clear()
         self.chatRev = None
-        self.view.tracks.reset()
+        if prev["dan"] != c["dan"]:
+            self.view.clearDan()
+        self.nextChat = 0
+        self.view.nextAdmission = 0
         if p:
             changes = {
                 k: c[k]
@@ -1280,7 +1324,10 @@ class Window(QWidget):
 
         def term():
             v, ok = QInputDialog.getText(
-                self, "频道词库", "仅在当前频道优先使用这条译法，留空移除。\n" + row.plain[:100], text=row.zh
+                self,
+                "频道词库",
+                "仅在当前频道优先使用这条译法，留空移除。\n" + row.plain[:100],
+                text=row.zh,
             )
             if ok:
                 k = row.plain.casefold()
@@ -1368,10 +1415,10 @@ class Window(QWidget):
         self.demo.setEnabled(False)
         self.src.setEnabled(False)
         self.player = Player(cfg)
-        self.view.tracks.reset()
+        self.view.clearDan()
         self.player.start()
         self.icons()
-        self.reveal()
+        self.showBars()
 
     def end(self):
         if self.player:
@@ -1384,14 +1431,15 @@ class Window(QWidget):
         self.view.img = None
         self.view.caption = ""
         self.view.msg = "已停止播放"
-        self.view.tracks.reset()
+        self.view.clearDan()
         self.info.setText("已停止  ·  字幕记录仍可导出")
         self.view.update()
-        self.reveal()
+        self.showBars()
         self.icons()
 
     def populate(self, p):
         chat = p.chat
+        self.danEpoch = p.epoch
         rows = list(chat.rows)
         t = now()
         c = self.c
@@ -1450,7 +1498,7 @@ class Window(QWidget):
     def tick(self):
         t0 = now()
         p = self.player
-        if self.overlay() and not self.pip:
+        if self.overlay() and not self.pip and not self.settingsOpen:
             pos = QCursor.pos()
             if pos != self.cursor and self.rect().contains(self.mapFromGlobal(pos)):
                 if self.hideBars:
@@ -1498,19 +1546,8 @@ class Window(QWidget):
         cap = ""
         if self.rows and self.rows[-1][0] <= t < self.rows[-1][1]:
             cap = lines(self.rows[-1], self.c["lang"])
-        redraw = False
-        if self.c["dan"] and t0 - self.lastFrame >= 0.026:
-            self.lastFrame = t0
-            self.view.tracks.update(
-                getattr(self, "danRows", []),
-                p.clock,
-                p.epoch,
-                self.c,
-                self.view.videoRect,
-                self.view.captionY,
-            )
-            redraw = True
-        if redraw or self.view.img is not p.frame or cap != self.view.caption or self.view.msg != p.status:
+        self.view.syncDan(now())
+        if self.view.img is not p.frame or cap != self.view.caption or self.view.msg != p.status:
             self.view.img = p.frame
             self.view.caption = cap
             self.view.msg = p.status

@@ -152,6 +152,7 @@ class Player:
         self.samples = collections.deque(maxlen=500)
         self.speech = collections.deque(maxlen=80)
         self.paused = False
+        self.buffering = False
         self.catching = False
         self.warming = True
         self.retarget()
@@ -221,7 +222,8 @@ class Player:
                 for a, b, en in parts:
                     self.speech.append((epoch, t + a, en))
                     push(
-                        self.trans, (epoch, t + a, t + max(a + 0.8, b + 0.17), en, received + a, self.asr_ms)
+                        self.trans,
+                        (epoch, t + a, t + max(a + 0.8, b + 0.17), en, received + a, self.asr_ms),
                     )
             except Exception as ex:
                 self.ai = "识别异常 " + type(ex).__name__
@@ -361,6 +363,7 @@ class Player:
     def play(self, c):
         video, audio = c.streams.video[0], c.streams.audio[0]
         video.thread_type = "SLICE"
+        self.buffering = True
         self.epoch += 1
         self.catching = False
         epoch = self.epoch
@@ -426,31 +429,36 @@ class Player:
             halt.set()
             at.join()
             vt.join()
+            self.buffering = True
 
     def sound(self, q, done, halt, height):
         with sd.OutputStream(samplerate=48000, channels=2, dtype="float32", latency=0.08) as stream:
-            waiting = True
+            self.buffering = True
             while not self.stop.is_set() and not halt.is_set():
                 if self.paused and self.edge - max(0, self.clock) < 55:
                     halt.wait(0.02)
                     continue
                 if self.paused:
                     self.paused = False
-                if not waiting and not done.is_set() and self.edge - max(0, self.clock) < self.target - 1.4:
-                    waiting = True
+                if (
+                    not self.buffering
+                    and not done.is_set()
+                    and self.edge - max(0, self.clock) < self.target - 1.4
+                ):
+                    self.buffering = True
                     self.status = "正在增加缓冲"
-                if waiting:
+                if self.buffering:
                     if not done.is_set() and self.edge - max(0, self.clock) < max(0.45, self.target):
                         halt.wait(0.02)
                         continue
-                    waiting = False
+                    self.buffering = False
                     self.status = f"播放中 · {height}p"
                 try:
                     t, pcm = q.get(timeout=0.08)
                 except queue.Empty:
                     if done.is_set():
                         break
-                    waiting = True
+                    self.buffering = True
                     self.status = "重新缓冲"
                     continue
                 if not done.is_set() and self.edge - t - self.target > 0.35 and self.catching:
