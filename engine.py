@@ -15,12 +15,15 @@ from faster_whisper import WhisperModel
 
 class Engine:
     def __init__(self, model="small.en", device="auto"):
-        base = ROOT / "models/translate-en_zh-1_9"
-        self.tok = sp.SentencePieceProcessor(model_file=str(base / "sentencepiece.model"))
+        # Native Windows model loaders can misread non-ASCII absolute paths.
+        # The launchers set the working directory to the application directory.
+        models = Path("models") if Path.cwd() == ROOT else ROOT / "models"
+        base = models / "translate-en_zh-1_9"
+        self.tok = sp.SentencePieceProcessor(model_proto=(base / "sentencepiece.model").read_bytes())
         self.mt = ct.Translator(str(base / "model"), device="cpu", compute_type="int8", intra_threads=4)
         self.device = "cuda" if device != "cpu" and ct.get_cuda_device_count() else "cpu"
         self.asr = WhisperModel(
-            str(ROOT / "models" / model),
+            str(models / model),
             device=self.device,
             compute_type="int8_float16" if self.device == "cuda" else "int8",
             cpu_threads=5,
