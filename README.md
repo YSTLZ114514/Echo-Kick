@@ -14,11 +14,11 @@
 
 点 **试看**，有声音有中文字幕就行了。然后填地址点 **开始观看**。看[踢击](https://zh.wikipedia.org/wiki/Kick_%28%E6%9C%8D%E5%8B%99%29)直接填 `xqc`，看[抽搐](https://zh.wikipedia.org/wiki/Twitch)填 `twitch.tv/xqc`，看[油管](https://zh.wikipedia.org/wiki/YouTube)复制正在播的那一页网址，`@频道名/live` 也行。自己有[播放列表](https://zh.wikipedia.org/wiki/M3U)的贴上它的清单地址，只翻译语音。
 
-如果你非要去[给他扒](https://github.com/YSTLZ114514/Echo-Kick)点绿色代码按钮下源码，里面没带[紫外线](https://docs.astral.sh/uv/)。自己点这个链接把紫外线装上。或者装过带启动器的[蟒蛇](https://zh.wikipedia.org/wiki/Python) 3.11。然后一样双击 `Echo.cmd`。
+如果你非要去[给他扒](https://github.com/YSTLZ114514/Echo-Kick)点绿色代码按钮下源码，里面没带[紫外线](https://docs.astral.sh/uv/)。自己点这个链接把溜溜梅装上。或者装过带启动器的[蟒蛇](https://zh.wikipedia.org/wiki/Python) 3.11。然后一样双击 `Echo.cmd`。
 
 首次启动要联网下载依赖和模型。进度条要是半天不动，先看网络和下载源，别对着它喊加油，下载器没有体育精神
 
-别一上来就冲着软件骂。它确实有一堆地方值得骂，下载卡住这口锅通常还得看网络和模型源。网线抽风、服务器装死、平台接口改版，三家互相踢皮球的时候，最后坐在电脑前挨气的还是你。
+如果这都没看懂那你活该啃食生肉
 
 ![Echo 桌面布局，右边是观众聊天。生成画面及示例消息](docs/desktop.jpg)
 
